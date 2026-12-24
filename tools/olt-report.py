@@ -14,7 +14,7 @@ Charts:
     curves can be matched to L1/L2/LLC capacity;
   * latency distributions (percentile curves, p0 to p99.99+) for every group
     of latency benchmarks (wake-ups, thread lifecycle, ...), from raw samples;
-  * malloc/free cost against block size.
+  * allocate + free pair cost against block size, per allocator (malloc, new, references).
 Plus a per-level memory summary, design hints and a full percentile table.
 """
 
@@ -37,6 +37,10 @@ def fmt_bytes(n, compact=False):
             s = f"{n / size:.3g}"
             return f"{s}{unit[0]}" if compact else f"{s} {unit}"
     return f"{int(n)}" if compact else f"{int(n)} B"
+
+
+def olt_size_label(b):
+    return f"{b >> 20} MiB" if b >= 1 << 20 and b % (1 << 20) == 0 else (f"{b >> 10} KiB" if b >= 1 << 10 else f"{b} B")
 
 
 def fmt_ns(v):
@@ -1178,21 +1182,157 @@ def build_report(doc, src_path, charts_dir):
             body += guide_link(*GUIDES[g], rs, plat)
         sections.append((g, title, body))
 
-    # ---- allocator
-    alloc = [r for r in results if r["name"] in ("alloc.malloc", "alloc.free") and "size" in r["params"]]
+    # ---- allocator: one allocate + free pair per block size, per allocator (alloc.malloc_free)
+    alloc = [r for r in results if r["name"] == "alloc.malloc_free" and "allocator" in r["params"] and "size" in r["params"]]
     if alloc:
-        def pts(name, key):
-            return sorted((parse_size_label(r["params"]["size"]), r["percentiles"][key] if key != "min" else r["min"])
-                          for r in alloc if r["name"] == name)
-        body = ("<p class='sub'>Cost of one <code>malloc()</code> and one <code>free()</code> per block size, in the "
-                "allocator's best case (the block is reused every iteration and never touched). Solid: p50, dashed: p99.</p>")
-        body += chart_block(Chart("alloc-size", "malloc / free latency vs block size", "bytes", True, "latency (log)", "ns",
-                                  [{"name": "malloc p50", "slot": 1, "points": pts("alloc.malloc", "p50")},
-                                   {"name": "malloc p99", "slot": 1, "dash": True, "points": pts("alloc.malloc", "p99")},
-                                   {"name": "free p50", "slot": 2, "points": pts("alloc.free", "p50")},
-                                   {"name": "free p99", "slot": 2, "dash": True, "points": pts("alloc.free", "p99")}]))
+        def pts(allocator):
+            return sorted((parse_size_label(r["params"]["size"]), r["percentiles"]["p50"])
+                          for r in alloc if r["params"]["allocator"] == allocator)
+        # Real allocators solid; references dashed (the floor each pattern can reach).
+        lines = [("malloc", 1, False), ("new", 2, False), ("slab", 3, True), ("stack", 4, True), ("null_pool", 5, True)]
+        body = ("<p class='sub'>Cost of one allocate-and-free pair of the same block, per size, in the allocator's best case "
+                "(the block is reused every time and its bytes are never written). Solid: real allocators. Dashed: "
+                "references for the same pattern; a real allocator faster than its reference is marked suspect in its "
+                "note.</p>")
+        body += chart_block(Chart("alloc-size", "allocate + free latency vs block size", "bytes", True, "latency (log)", "ns",
+                                  [{"name": f"{a} p50", "slot": slot, "dash": dash, "points": pts(a)}
+                                   for a, slot, dash in lines if pts(a)]))
         body += guide_link("alloc.md", "heap allocator", alloc, plat)
         sections.append(("alloc", "Heap allocator", body))
+
+    # ---- side by side: the allocator comparison across the happy path and the stress mode
+    sbs = []
+    happy = [r for r in results if r["name"] == "alloc.malloc_free" and "allocator" in r["params"]]
+    if happy:
+        sizes = sorted({parse_size_label(r["params"]["size"]) for r in happy})
+        def hp(alloc_name, size):
+            for r in happy:
+                if r["params"]["allocator"] == alloc_name and parse_size_label(r["params"]["size"]) == size:
+                    return r["percentiles"]["p50"]
+            return None
+        cols = ["malloc", "new", "slab", "stack"]
+        head = "".join(f"<th>{c}{' (reference)' if c in ('slab', 'stack') else ''}</th>" for c in cols)
+        rows_html = []
+        for size in sizes:
+            ref = hp("slab", size)
+            cells = []
+            for c in cols:
+                v = hp(c, size)
+                if v is None:
+                    cells.append("<td>not run</td>")
+                    continue
+                ratio = f" · {v / ref:.1f}× slab" if ref and c in ("malloc", "new") else ""
+                cells.append(f"<td>{fmt_ns(v)}{ratio}</td>")
+            rows_html.append(f"<tr><th>{olt_size_label(size)}</th>" + "".join(cells) + "</tr>")
+        sbs.append("<h3>Happy path: one allocate + free pair, p50</h3>"
+                   "<p class='sub'>Best single-shot cost for each size, per allocator. The ratio is against the slab "
+                   "reference for the same pattern. A small ratio (about 1.2 or less) means a custom allocator would gain "
+                   "little on this pattern.</p>"
+                   "<div class='table-wrap'><table><tr><th>size</th>" + head + "</tr>" + "".join(rows_html) + "</table></div>")
+
+    stress = [r for r in results if r["name"] == "alloc.churn.epoch" and "profile" in r["params"]]
+    if stress:
+        profiles = ["same", "small", "medium", "wide"]
+        cols = ["malloc", "new", "size_class"]
+        def sp(prof, alloc_name):
+            for r in stress:
+                if r["params"]["profile"] == prof and r["params"]["allocator"] == alloc_name:
+                    return r
+            return None
+        head = "".join(f"<th>{c}{' (reference)' if c == 'size_class' else ''}</th>" for c in cols)
+        rows_html = []
+        for prof in profiles:
+            ref = sp(prof, "size_class")
+            cells = []
+            for c in cols:
+                r = sp(prof, c)
+                if r is None:
+                    cells.append("<td>not run</td>")
+                    continue
+                v = r["percentiles"]["p50"]
+                m = re.search(r"address space / live ([0-9.]+)x", r.get("note", ""))
+                mem = f" · {m.group(1)}× memory" if m else ""
+                ratio = f" · {v / ref['percentiles']['p50']:.1f}× reference" if ref and c != "size_class" else ""
+                cells.append(f"<td>{fmt_ns(v)} avg per op{ratio}{mem}</td>")
+            rows_html.append(f"<tr><th>{html.escape(prof)}</th>" + "".join(cells) + "</tr>")
+        sbs.append("<h3>Stress: average cost per operation under churn, p50 of epochs</h3>"
+                   "<p class='sub'>256 MiB live set, random frees and allocations per profile. The ratio is against the "
+                   "size_class reference, which frees and pays for it in memory (the memory figure is address space "
+                   "against live bytes). Worst cases are not shown here until the run is repeated and its conditions are "
+                   "marked (#47, #48).</p>"
+                   "<div class='table-wrap'><table><tr><th>profile</th>" + head + "</tr>" + "".join(rows_html) + "</table></div>")
+
+    # ---- aged heap: churn with a fixed live set (alloc.churn)
+    churn = [r for r in results if r["name"] == "alloc.churn.epoch" and "profile" in r["params"]]
+    if churn:
+        def tail_p99(prof, alloc_name, call):
+            for r in results:
+                p = r["params"]
+                if r["name"] == "alloc.churn" and p.get("profile") == prof and p.get("allocator") == alloc_name \
+                        and p.get("call") == call and r["percentiles"].get("p99") is not None:
+                    return r["percentiles"]["p99"]
+            return None
+
+        ch_html = ["<h3>Aged heap: churn on a 256 MiB live set</h3>"
+                   "<p class='sub'>Each step frees a random live block and allocates one of a seeded random size. Bars: "
+                   "the average cost per operation over an epoch (p50 of 8 epochs; the tip gives the spread and the single "
+                   "malloc and free calls at p99, which include the clock read). Shorter is better.</p>"]
+        for prof in ("same", "small", "medium", "wide"):
+            rows = []
+            for r in churn:
+                if r["params"].get("profile") != prof:
+                    continue
+                alloc_name = r["params"]["allocator"]
+                v = r["percentiles"]["p50"]
+                lo, hi = r["min"], r["max"]
+                pm, pf = tail_p99(prof, alloc_name, "malloc"), tail_p99(prof, alloc_name, "free")
+                rows.append({"label": alloc_name, "value": v, "text": f"p50 {fmt_ns(v)}",
+                             "tip": f"<b>{html.escape(alloc_name)}</b><br>epochs {fmt_ns(lo)} to {fmt_ns(hi)}"
+                                    + (f"<br>malloc call p99 {fmt_ns(pm)}" if pm is not None else "")
+                                    + (f"<br>free call p99 {fmt_ns(pf)}" if pf is not None else "")})
+            if rows:
+                ch_html.append(chart_block(BarChart(f"churn-{prof}", f"{prof} sizes: ns per operation (free + allocate)",
+                                                    "ns per operation (p50 of epochs)", rows)))
+        holes = [r for r in results if r["name"] == "alloc.churn.holes" and "request" in r["params"]]
+        if holes:
+            rows = [{"label": f"{r['params']['request']} ({r['params']['size']})", "value": r["percentiles"]["p50"],
+                     "text": f"p50 {fmt_ns(r['percentiles']['p50'])}",
+                     "tip": f"<b>{html.escape(r['params']['request'])}</b><br>p50 {fmt_ns(r['percentiles']['p50'])} · "
+                            f"p99 {fmt_ns(r['percentiles'].get('p99'))} · max {fmt_ns(r['max'])}"} for r in holes]
+            ch_html.append("<h3>Holes: requests that fit the holes, and requests that do not</h3>"
+                           "<p class='sub'>An arena of 4 KiB blocks with every second one freed; bursts of 1024 requests "
+                           "are timed. A 4 KiB request reuses a hole; an 8 KiB request cannot, so it comes from the top of "
+                           "the heap. Shorter is better.</p>")
+            ch_html.append(chart_block(BarChart("churn-holes", "holes: ns per malloc() call", "ns per call (p50 of bursts)", rows)))
+        ch_html.append(guide_link("alloc-churn.md", "allocation on an aged heap", churn + holes, plat))
+        sections.append(("churn", "Aged heap", "".join(ch_html)))
+
+    # ---- allocation only vs the fastest implementable allocator (alloc.vs_fastest)
+    vf = [r for r in results if r["name"] == "alloc.vs_fastest" and "condition" in r["params"] and "size" in r["params"]]
+    if vf:
+        def vf_pts(cond, allocator):
+            return sorted((parse_size_label(r["params"]["size"]), r["percentiles"]["p50"])
+                          for r in vf if r["params"]["condition"] == cond and r["params"]["allocator"] == allocator)
+        vf_html = ["<h3>Allocation only: real allocators against the fastest implementable one</h3>"
+                   "<p class='sub'>Allocate n blocks, then release them all (nothing is freed inside a round). Solid: real "
+                   "allocators. Dashed: the ideals, an inline bump pointer with (bump_header) and without (bump) the header "
+                   "write. This is an upper bound on what a custom allocator could save: valid for allocate-then-release-all "
+                   "patterns, not for long-lived objects (see the aged-heap section). Top: fresh memory, each round in its own "
+                   "process, so first touch costs a page fault. Bottom: pre-faulted memory, glibc trimming off.</p>"]
+        for cond, title in (("fresh", "fresh memory: ns per allocation"), ("prefault", "pre-faulted memory: ns per allocation")):
+            series = [{"name": "malloc p50", "slot": 1, "points": vf_pts(cond, "malloc")},
+                      {"name": "new p50", "slot": 2, "points": vf_pts(cond, "new")},
+                      {"name": "pmr_monotonic p50", "slot": 3, "points": vf_pts(cond, "pmr_monotonic")},
+                      {"name": "bump_header p50 (ideal)", "slot": 4, "dash": True, "points": vf_pts(cond, "bump_header")},
+                      {"name": "bump p50 (ideal)", "slot": 5, "dash": True, "points": vf_pts(cond, "bump")}]
+            series = [x for x in series if x["points"]]
+            if series:
+                vf_html.append(chart_block(Chart(f"vs-fastest-{cond}", title, "bytes", True, "latency (log)", "ns", series)))
+        vf_html.append(guide_link("alloc-vs-fastest.md", "allocation only against the fastest allocator", vf, plat))
+        sections.append(("vs-fastest", "Allocation only vs the fastest", "".join(vf_html)))
+
+    if sbs:
+        sections.append(("side-by-side", "Allocators side by side", "".join(sbs)))
 
     # ---- design patterns: variants of one task side by side
     pat_html = []

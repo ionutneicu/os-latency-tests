@@ -80,6 +80,11 @@ int olt_os_stdin_is_terminal(void);
  * effects of base pages stay visible. Returns NULL on failure. */
 void* olt_os_alloc_buffer(size_t size, int huge);
 void  olt_os_free_buffer(void* p, size_t size);
+/* Page-aligned anonymous buffer that is NOT touched: the first write to each page
+ * takes a page fault, as fresh heap memory does. Uses the kernel's default page policy
+ * (as glibc's heap does), not a forced page size. For fresh-memory measurements;
+ * release with olt_os_free_buffer. Returns NULL on failure. */
+void* olt_os_reserve_buffer(size_t size);
 /* Transparent huge page policy, e.g. "always", "madvise", "never", or "". */
 void olt_os_thp_mode(char* buf, size_t len);
 

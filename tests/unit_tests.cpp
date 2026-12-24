@@ -16,6 +16,7 @@
 #include "olt/hal/perf.h"
 #include "olt/platform.hpp"
 #include "olt/stats.hpp"
+#include "../src/benchmarks/alloc_util.hpp"
 
 static int g_failures = 0;
 
@@ -236,6 +237,70 @@ static void test_build_optimization()
     CHECK(olt::unoptimised_languages({0, 0}) == "C++ and C");
 }
 
+static void test_alloc_references()
+{
+    // Stack: LIFO. Rewinding the last block reuses its bytes; exhausting it returns null.
+    olt::alloc::Stack st(256);
+    void* a = st.allocate(64);
+    void* b = st.allocate(64);
+    CHECK(a && b && b > a);
+    st.deallocate(b, 64);
+    st.deallocate(a, 64);
+    CHECK(st.allocate(64) == a);
+    CHECK(st.allocate(1 << 20) == nullptr);
+
+    // Slab: two distinct blocks, empty list returns null, a freed block comes back first.
+    olt::alloc::Slab sl(32, 2);
+    void* x = sl.allocate(32);
+    void* y = sl.allocate(32);
+    CHECK(x && y && x != y);
+    CHECK(sl.allocate(32) == nullptr);
+    sl.deallocate(x, 32);
+    CHECK(sl.allocate(32) == x);
+
+    // Every adapter hands out aligned, non-null blocks.
+    olt::alloc::Malloc m;
+    olt::alloc::New n;
+    olt::alloc::NullPool np;
+    olt::alloc::Slab fresh(32, 2);
+    CHECK(olt::alloc::allocates_correctly(m, 4096));
+    CHECK(olt::alloc::allocates_correctly(n, 4096));
+    CHECK(olt::alloc::allocates_correctly(np, 64));
+    CHECK(olt::alloc::allocates_correctly(st, 64));
+    CHECK(olt::alloc::allocates_correctly(fresh, 32));
+    CHECK(olt::alloc::size_label(4096) == "4K" && olt::alloc::size_label(16u << 20) == "16M");
+
+    // Bump: consecutive blocks, reset reuses the start, exhaustion returns null.
+    olt::alloc::Bump bump(256);
+    void* b1 = bump.allocate(64);
+    void* b2 = bump.allocate(64);
+    CHECK(b1 && b2 && static_cast<char*>(b2) == static_cast<char*>(b1) + 64);
+    bump.reset();
+    CHECK(bump.allocate(64) == b1);
+    CHECK(bump.allocate(4096) == nullptr);
+
+    // BumpHeader: the block size is written one word before each block.
+    olt::alloc::BumpHeader header(256);
+    void* h1 = header.allocate(16);
+    void* h2 = header.allocate(16);
+    CHECK(h1 && h2 && static_cast<char*>(h2) == static_cast<char*>(h1) + 32);
+    CHECK(*reinterpret_cast<size_t*>(static_cast<char*>(h1) - olt::alloc::kAlign) == 16);
+
+    // pmr monotonic over a fixed region: no fallback to the heap, so exhaustion returns null.
+    olt::alloc::PmrMonotonic pmr(4096);
+    CHECK(pmr.allocate(64) != nullptr);
+    CHECK(pmr.allocate(1 << 20) == nullptr);
+    pmr.reset();
+    CHECK(pmr.allocate(64) != nullptr);
+
+    // SizeClass: a freed block of the same class comes back, and sizes in one class share it.
+    olt::alloc::SizeClass sc(1 << 16);
+    void* s1 = sc.allocate(100);
+    sc.deallocate(s1, 100);
+    CHECK(sc.allocate(120) == s1);
+    CHECK(olt::alloc::SizeClass::class_of(16) == 0 && olt::alloc::SizeClass::class_of(17) == 1);
+}
+
 int main()
 {
     test_percentiles();
@@ -245,6 +310,7 @@ int main()
     test_floor_and_batch();
     test_warmup_logic();
     test_build_optimization();
+    test_alloc_references();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return EXIT_FAILURE;

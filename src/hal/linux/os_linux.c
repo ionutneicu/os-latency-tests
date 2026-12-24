@@ -410,6 +410,15 @@ int olt_os_cpu_busy(unsigned sample_ms, double* overall, double* per_cpu, int ma
 
 int olt_os_stdin_is_terminal(void) { return isatty(STDIN_FILENO); }
 
+void* olt_os_reserve_buffer(size_t size)
+{
+    void* p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    /* No madvise: the kernel's default policy for anonymous memory applies, the same one glibc's heap
+     * gets. Forcing base pages (MADV_NOHUGEPAGE) would turn off multi-size THP and make fresh memory
+     * look several times slower than malloc's heap for a reason that is not the allocator's. */
+    return p == MAP_FAILED ? NULL : p;
+}
+
 void olt_os_free_buffer(void* p, size_t size)
 {
     if (p) munmap(p, size);

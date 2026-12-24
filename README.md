@@ -274,7 +274,9 @@ Installed packages provide it as `olt-report`.
 | `cpu.ilp` | ns per operation with 1 to 16 independent dependency chains (integer multiply, double add/multiply, L1 loads, DRAM loads): how far to unroll and how many cache misses overlap |
 | `multicore.false_sharing` | cost per increment when two cores update counters 8 to 512 bytes apart (plain `++` and atomic `fetch_add`), vs one core alone: the padding this CPU needs |
 | `pattern.*` | design-pattern comparisons, see [Design patterns](#design-patterns) |
-| `alloc.malloc`, `alloc.free` | `malloc()`/`free()` of one block, 16 B to 16 MiB, allocator best case (block reused, memory untouched) |
+| `alloc.malloc_free` | allocate + free of one block, 16 B to 16 MiB, per allocator: `malloc`, `new`, and references `slab`, `stack`, `null_pool` (best case: block reused, memory untouched) |
+| `alloc.churn` | allocation on an aged heap: 256 MiB live set, random frees and allocations of a seeded profile (same, small, medium, wide), per allocator, each in a fresh process; then holes (fitting and non-fitting requests into a holed arena) |
+| `alloc.vs_fastest` | allocation only (nothing freed): `malloc`, `new`, `pmr_monotonic` against the fastest implementable ideal, a bump pointer with (`bump_header`) and without (`bump`) its header write, on fresh and pre-faulted memory, 16 B to 16 MiB |
 
 The memory sweep allocates and pre-faults one buffer up front and reuses
 prefixes of it for every size, so page faults never show up in the curves.

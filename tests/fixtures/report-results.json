@@ -116,16 +116,17 @@
  "warnings": [],
  "results": [
   {
-   "name": "alloc.malloc",
+   "name": "alloc.malloc_free",
    "params": {
+    "allocator": "malloc",
     "size": "16"
    },
    "unit": "ns",
    "source": {
     "file": "src/benchmarks/alloc.cpp",
-    "line": 23
+    "line": 15
    },
-   "note": "best case: same block reused every iteration, memory never touched",
+   "note": "",
    "count": 200,
    "min": 30,
    "max": 32,
@@ -146,43 +147,15 @@
    ]
   },
   {
-   "name": "alloc.free",
+   "name": "alloc.malloc_free",
    "params": {
-    "size": "16"
-   },
-   "unit": "ns",
-   "source": {
-    "file": "src/benchmarks/alloc.cpp",
-    "line": 23
-   },
-   "count": 200,
-   "min": 29,
-   "max": 260,
-   "mean": 33.735,
-   "stddev": 18.94224958,
-   "mad": 0,
-   "percentiles": {
-    "p50": 31,
-    "p90": 32,
-    "p99": 82.62,
-    "p99_9": 236.916,
-    "p99_99": 257.6916
-   },
-   "unreliable_percentiles": [
-    "p99",
-    "p99_9",
-    "p99_99"
-   ]
-  },
-  {
-   "name": "alloc.malloc",
-   "params": {
+    "allocator": "malloc",
     "size": "64"
    },
    "unit": "ns",
    "source": {
     "file": "src/benchmarks/alloc.cpp",
-    "line": 23
+    "line": 15
    },
    "count": 200,
    "min": 30,
@@ -201,46 +174,19 @@
     "p99",
     "p99_9",
     "p99_99"
-   ]
+   ],
+   "note": ""
   },
   {
-   "name": "alloc.free",
+   "name": "alloc.malloc_free",
    "params": {
-    "size": "64"
-   },
-   "unit": "ns",
-   "source": {
-    "file": "src/benchmarks/alloc.cpp",
-    "line": 23
-   },
-   "count": 200,
-   "min": 29,
-   "max": 103,
-   "mean": 31.245,
-   "stddev": 5.166083341,
-   "mad": 0,
-   "percentiles": {
-    "p50": 31,
-    "p90": 32,
-    "p99": 33.04,
-    "p99_9": 89.866,
-    "p99_99": 101.6866
-   },
-   "unreliable_percentiles": [
-    "p99",
-    "p99_9",
-    "p99_99"
-   ]
-  },
-  {
-   "name": "alloc.malloc",
-   "params": {
+    "allocator": "malloc",
     "size": "256"
    },
    "unit": "ns",
    "source": {
     "file": "src/benchmarks/alloc.cpp",
-    "line": 23
+    "line": 15
    },
    "count": 200,
    "min": 30,
@@ -259,36 +205,8 @@
     "p99",
     "p99_9",
     "p99_99"
-   ]
-  },
-  {
-   "name": "alloc.free",
-   "params": {
-    "size": "256"
-   },
-   "unit": "ns",
-   "source": {
-    "file": "src/benchmarks/alloc.cpp",
-    "line": 23
-   },
-   "count": 200,
-   "min": 29,
-   "max": 157,
-   "mean": 32.28,
-   "stddev": 10.61674036,
-   "mad": 0,
-   "percentiles": {
-    "p50": 31,
-    "p90": 32,
-    "p99": 54.5,
-    "p99_9": 146.453,
-    "p99_99": 155.9453
-   },
-   "unreliable_percentiles": [
-    "p99",
-    "p99_9",
-    "p99_99"
-   ]
+   ],
+   "note": ""
   },
   {
    "name": "multicore.atomic_contention",

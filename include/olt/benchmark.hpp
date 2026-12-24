@@ -182,36 +182,47 @@ Timed time_each(const Context& ctx, Fn&& op)
 // is a negligible share of each sample.
 inline constexpr double kBatchFloorMultiple = 100.0;
 
+// Elapsed ns of n back-to-back calls of op: the one clock pair around a batch.
 template <class Fn>
-Timed time_batch(const Context& ctx, Fn&& op)
+uint64_t batch_run_ns(Fn& op, uint64_t n)
+{
+    const uint64_t t0 = now_ns();
+    for (uint64_t i = 0; i < n; ++i) op();
+    return now_ns() - t0;
+}
+
+// Batch size for op: untimed warm-up first, then n doubles until the fastest of three
+// runs lasts kBatchFloorMultiple clock-read costs. Taking the minimum keeps one slow run
+// (an interrupt, a fault) from ending the search early. Used by time_batch, and by
+// benchmarks that keep their samples somewhere other than the heap (alloc_util.hpp).
+template <class Fn>
+uint64_t batch_size(const Context& ctx, Fn&& op)
 {
     const double target_ns = kBatchFloorMultiple * (ctx.clock_floor_ns() > 1.0 ? ctx.clock_floor_ns() : 1.0);
     const Config& cfg = ctx.config();
-    auto run = [&op](uint64_t n) {
-        const uint64_t t0 = now_ns();
-        for (uint64_t i = 0; i < n; ++i) op();
-        return now_ns() - t0;
-    };
-
     // Untimed warm-up first, so a slow first call (page faults, cold code, heap
     // growth) is not taken for the cost of one operation when choosing n.
     for (size_t i = 0; i < cfg.warmup; ++i) op();
-
-    // Double n until the fastest of three runs lasts the target. Taking the minimum
-    // keeps one slow run (an interrupt, a fault) from ending the search early.
     uint64_t n = 1;
     while (n < (uint64_t(1) << 40)) {
-        uint64_t best = run(n);
-        for (int k = 0; k < 2; ++k) best = std::min(best, run(n));
+        uint64_t best = batch_run_ns(op, n);
+        for (int k = 0; k < 2; ++k) best = std::min(best, batch_run_ns(op, n));
         if (static_cast<double>(best) >= target_ns) break;
         n *= 2;
     }
+    return n;
+}
 
-    for (size_t i = 0; i < cfg.warmup; ++i) run(n);
+template <class Fn>
+Timed time_batch(const Context& ctx, Fn&& op)
+{
+    const Config& cfg = ctx.config();
+    const uint64_t n = batch_size(ctx, op);
+    for (size_t i = 0; i < cfg.warmup; ++i) batch_run_ns(op, n);
     Timed out;
     out.ops_per_sample = n;
     out.samples.reserve(cfg.samples);
-    for (size_t i = 0; i < cfg.samples; ++i) out.samples.push_back(static_cast<double>(run(n)) / static_cast<double>(n));
+    for (size_t i = 0; i < cfg.samples; ++i) out.samples.push_back(static_cast<double>(batch_run_ns(op, n)) / static_cast<double>(n));
     return out;
 }
 
