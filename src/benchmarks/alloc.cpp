@@ -1,51 +1,40 @@
-// Heap allocator latencies: malloc() immediately followed by free(), per size.
-// This is the allocator's best case: the freed block is reused by the next
-// malloc (thread caches / free lists), and the block is never touched, so
-// page-fault cost of first use is excluded. Large sizes typically go straight
-// to mmap/munmap. Fragmented-heap and first-touch variants come later.
+// Allocator pair latency: allocate one block and free it at once, per block size, for the
+// real allocators (malloc, new) and the reference allocators (null_pool, stack, slab) that
+// set the floor for that pattern. Each pair is batch timed (see alloc_util.hpp), so the
+// clock read is negligible even for the cheapest references.
+//
+// Only the reuse case is measured here: the same block comes back on every pair and its
+// bytes are never written. First-touch cost, fragmentation and mixed sizes are in
+// alloc.churn; the allocation-only comparison is in alloc.vs_fastest.
 
-#include <cstdlib>
-#include <string>
-
+#include "alloc_util.hpp"
 #include "olt/benchmark.hpp"
 
-namespace {
-
-std::string size_label(size_t bytes)
-{
-    if (bytes >= (1u << 20)) return std::to_string(bytes >> 20) + "M";
-    if (bytes >= (1u << 10)) return std::to_string(bytes >> 10) + "K";
-    return std::to_string(bytes);
-}
-
-}  // namespace
+using olt::alloc::add_pair_result;
 
 OLT_BENCHMARK("alloc.malloc_free",
-              "malloc() and free() latency of a single block, for block sizes from 16 B to 16 MiB "
-              "(alloc.malloc, alloc.free)")
+              "allocate and free one block at once, per allocator (malloc, new; references null_pool, stack, "
+              "slab), for block sizes from 16 B to 16 MiB (alloc.malloc_free)")
 {
-    const olt::Config& cfg = ctx.config();
-    const size_t total = cfg.warmup + cfg.samples;
     for (size_t size = 16; size <= (16u << 20); size *= 4) {
-        std::vector<double> m, f;
-        m.reserve(cfg.samples);
-        f.reserve(cfg.samples);
-        for (size_t i = 0; i < total; ++i) {
-            const uint64_t t0 = olt::now_ns();
-            void* p = std::malloc(size);
-            olt::do_not_optimize(p);
-            const uint64_t t1 = olt::now_ns();
-            std::free(p);
-            const uint64_t t2 = olt::now_ns();
-            if (i >= cfg.warmup) {
-                m.push_back(static_cast<double>(t1 - t0));
-                f.push_back(static_cast<double>(t2 - t1));
-            }
-        }
-        const olt::Params params{{"size", size_label(size)}};
-        const char* note = size == 16 ? "best case: same block reused every iteration, memory never touched" : "";
-        // Per-call samples (one malloc or free each), so the floor check applies.
-        ctx.add_timed_result("alloc.malloc", params, olt::Timed{std::move(m), 1}, note);
-        ctx.add_timed_result("alloc.free", params, olt::Timed{std::move(f), 1});
+        olt::alloc::NullPool null_alloc;
+        add_pair_result(ctx, null_alloc, "alloc.malloc_free", size,
+                        "reference: the harness cost with no allocator, the floor");
+
+        olt::alloc::Stack stack_alloc(size);
+        add_pair_result(ctx, stack_alloc, "alloc.malloc_free", size, "reference: LIFO bump pointer");
+
+        // The slab is the reference for malloc and new: one block, reused, same pattern.
+        olt::alloc::Slab slab_alloc(size, 2);
+        const double slab_ns = add_pair_result(ctx, slab_alloc, "alloc.malloc_free", size,
+                                               "reference: one block size on a free list");
+
+        olt::alloc::Malloc malloc_alloc;
+        add_pair_result(ctx, malloc_alloc, "alloc.malloc_free", size,
+                        size == 16 ? "best case: the same block is reused on every pair and its bytes are never written" : "",
+                        slab_ns);
+
+        olt::alloc::New new_alloc;
+        add_pair_result(ctx, new_alloc, "alloc.malloc_free", size, "", slab_ns);
     }
 }
